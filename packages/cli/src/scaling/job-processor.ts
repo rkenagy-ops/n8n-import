@@ -346,10 +346,15 @@ export class JobProcessor {
 				? this.scheduleTimeoutCancellation(job.id, executionTimeoutTimestamp)
 				: undefined;
 
-		const run = await workflowRun;
-
-		clearTimeoutWatchdog?.();
-		delete this.runningJobs[job.id];
+		let run: IRun;
+		try {
+			run = await workflowRun;
+		} finally {
+			// Ensure a rejected run still clears the watchdog and its `runningJobs` entry, so a
+			// failed execution isn't left reported as running or hit by a delayed cancellation.
+			clearTimeoutWatchdog?.();
+			delete this.runningJobs[job.id];
+		}
 
 		if (run?.status === 'canceled') {
 			const reason = this.jobCancellationReasons.get(job.id) ?? 'manual';

@@ -2149,6 +2149,68 @@ describe('JobProcessor', () => {
 
 			expect(cancel).not.toHaveBeenCalled();
 		});
+
+		it('clears the watchdog and running-job entry even when the run rejects', async () => {
+			vi.useFakeTimers();
+
+			const executionRepository = mock<ExecutionRepository>();
+			const executionPersistence = mock<ExecutionPersistence>();
+			executionPersistence.findSingleExecution.mockResolvedValueOnce(
+				mock<IExecutionResponse>({
+					mode: 'manual',
+					workflowData: {
+						id: 'workflow-id',
+						nodes: [],
+						staticData: {},
+						settings: { executionTimeout: 5 },
+					},
+					data: mock<IRunExecutionData>({ executionData: undefined }),
+				}),
+			);
+
+			const cancel = vi.fn();
+			let rejectRun!: (error: Error) => void;
+			const runPromise = new Promise<IRun>((_resolve, reject) => {
+				rejectRun = reject;
+			});
+			const workflowRun = Object.assign(runPromise, { cancel }) as unknown as PCancelable<IRun>;
+
+			const manualExecutionService = mock<ManualExecutionService>();
+			manualExecutionService.runManually.mockReturnValue(workflowRun);
+
+			const jobProcessor = new JobProcessor(
+				logger,
+				executionRepository,
+				executionPersistence,
+				mock(),
+				mock(),
+				mock(),
+				manualExecutionService,
+				executionsConfig,
+				mock(),
+				mock(),
+			);
+
+			const job = mock<Job>({ data: { executionId: 'execution-id', loadStaticData: false } });
+
+			const processing = jobProcessor.processJob(job);
+			const assertion = expect(processing).rejects.toThrow('worker crashed');
+
+			// Flush the microtasks processJob runs before it starts tracking the job.
+			await vi.advanceTimersByTimeAsync(0);
+			expect(jobProcessor.getRunningJobIds()).toContain(String(job.id));
+
+			rejectRun(new Error('worker crashed'));
+			await assertion;
+
+			// The running-job entry must be gone, not left dangling as still "running".
+			expect(jobProcessor.getRunningJobIds()).not.toContain(String(job.id));
+
+			// The watchdog must be cleared too: advancing past the workflow timeout must not
+			// trigger a delayed, spurious cancellation of an already-failed execution.
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(cancel).not.toHaveBeenCalled();
+		});
 	});
 
 	describe('project info in log metadata', () => {
