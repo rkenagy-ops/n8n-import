@@ -2033,6 +2033,74 @@ describe('JobProcessor', () => {
 			);
 		});
 
+		it("reschedules in bounded chunks for timeouts beyond setTimeout's max delay", async () => {
+			vi.useFakeTimers();
+
+			// `setTimeout`'s delay is a 32-bit signed int; beyond ~24.8 days (2^31 - 1 ms) it
+			// truncates and fires almost immediately instead of waiting the full duration.
+			const thirtyDaysInSeconds = 30 * 24 * 60 * 60;
+			const longExecutionsConfig = mock<ExecutionsConfig>({
+				timeout: -1,
+				maxTimeout: thirtyDaysInSeconds,
+			});
+
+			const executionRepository = mock<ExecutionRepository>();
+			const executionPersistence = mock<ExecutionPersistence>();
+			executionPersistence.findSingleExecution.mockResolvedValueOnce(
+				mock<IExecutionResponse>({
+					mode: 'manual',
+					workflowData: {
+						id: 'workflow-id',
+						nodes: [],
+						staticData: {},
+						settings: { executionTimeout: thirtyDaysInSeconds },
+					},
+					data: mock<IRunExecutionData>({ executionData: undefined }),
+				}),
+			);
+
+			const cancel = vi.fn();
+			let resolveRun: (run: IRun) => void;
+			const runPromise = new Promise<IRun>((resolve) => {
+				resolveRun = resolve;
+			});
+			cancel.mockImplementation(() => {
+				resolveRun(mock<IRun>({ status: 'canceled' }));
+			});
+			const workflowRun = Object.assign(runPromise, { cancel }) as unknown as PCancelable<IRun>;
+
+			const manualExecutionService = mock<ManualExecutionService>();
+			manualExecutionService.runManually.mockReturnValue(workflowRun);
+
+			const jobProcessor = new JobProcessor(
+				logger,
+				executionRepository,
+				executionPersistence,
+				mock(),
+				mock(),
+				mock(),
+				manualExecutionService,
+				longExecutionsConfig,
+				mock(),
+				mock(),
+			);
+
+			const job = mock<Job>({ data: { executionId: 'execution-id', loadStaticData: false } });
+
+			const processing = jobProcessor.processJob(job);
+			const assertion = expect(processing).rejects.toThrow(TimeoutExecutionCancelledError);
+
+			// A naive `setTimeout(ms)` with `ms` beyond the 32-bit limit would fire here already.
+			await vi.advanceTimersByTimeAsync(2 ** 31);
+			expect(cancel).not.toHaveBeenCalled();
+
+			// Advancing past the full 30-day timeout must still cancel the job.
+			await vi.advanceTimersByTimeAsync(thirtyDaysInSeconds * 1000);
+			await assertion;
+
+			expect(cancel).toHaveBeenCalledTimes(1);
+		});
+
 		it('does not cancel the job before the workflow timeout elapses', async () => {
 			vi.useFakeTimers();
 

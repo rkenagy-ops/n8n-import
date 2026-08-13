@@ -66,6 +66,9 @@ import { WebhookResponseRelay } from './webhook-response-relay';
  */
 @Service()
 export class JobProcessor {
+	/** `setTimeout`'s max delay (its 32-bit signed int limit), i.e. ~24.8 days. */
+	private static readonly MAX_TIMEOUT_DELAY_MS = 2 ** 31 - 1;
+
 	private readonly runningJobs: Record<JobId, RunningJob> = {};
 
 	/** Reason a running job was cancelled, recorded by {@link cancelJob} and consumed once the job settles. */
@@ -338,15 +341,14 @@ export class JobProcessor {
 		// cannot interrupt a single node stuck mid-execution (e.g. a hanging HTTP call). This
 		// watchdog cancels the job independently of node boundaries, mirroring the regular-process
 		// timeout in `WorkflowRunner.runMainProcess`.
-		let timeoutWatchdog: NodeJS.Timeout | undefined;
-		if (executionTimeoutTimestamp !== undefined) {
-			const msUntilTimeout = Math.max(executionTimeoutTimestamp - Date.now(), 0);
-			timeoutWatchdog = setTimeout(() => this.cancelJob(job.id, 'timeout'), msUntilTimeout);
-		}
+		const clearTimeoutWatchdog =
+			executionTimeoutTimestamp !== undefined
+				? this.scheduleTimeoutCancellation(job.id, executionTimeoutTimestamp)
+				: undefined;
 
 		const run = await workflowRun;
 
-		clearTimeout(timeoutWatchdog);
+		clearTimeoutWatchdog?.();
 		delete this.runningJobs[job.id];
 
 		if (run?.status === 'canceled') {
@@ -524,6 +526,27 @@ export class JobProcessor {
 		this.jobCancellationReasons.set(jobId, reason);
 		runningJob.run.cancel();
 		delete this.runningJobs[jobId];
+	}
+
+	/**
+	 * Schedules cancellation of `jobId` once `timeoutTimestamp` is reached, returning a function
+	 * to clear it early (e.g. once the job finishes on its own). `setTimeout` silently truncates
+	 * delays beyond ~24.8 days (its 32-bit signed int limit) and fires almost immediately instead,
+	 * so a timeout far in the future is scheduled in bounded chunks and re-evaluated each time.
+	 */
+	private scheduleTimeoutCancellation(jobId: JobId, timeoutTimestamp: number): () => void {
+		let timer: NodeJS.Timeout;
+
+		const schedule = () => {
+			const msUntilTimeout = Math.max(timeoutTimestamp - Date.now(), 0);
+			timer =
+				msUntilTimeout > JobProcessor.MAX_TIMEOUT_DELAY_MS
+					? setTimeout(schedule, JobProcessor.MAX_TIMEOUT_DELAY_MS)
+					: setTimeout(() => this.cancelJob(jobId, 'timeout'), msUntilTimeout);
+		};
+		schedule();
+
+		return () => clearTimeout(timer);
 	}
 
 	getRunningJobIds(): JobId[] {
