@@ -10,7 +10,19 @@ import {
 	WorkflowExecute,
 	SupplyDataContext,
 } from 'n8n-core';
+import {
+	ManualExecutionCancelledError,
+	NodeConnectionTypes,
+	NodeOperationError,
+	TimeoutExecutionCancelledError,
+	Workflow,
+	UnexpectedError,
+	createRunExecutionData,
+	runDataAttemptedDynamicCredentials,
+	runDataUsedDynamicCredentials,
+} from 'n8n-workflow';
 import type {
+	CancellationReason,
 	ExecutionStatus,
 	IDataObject,
 	IExecuteData,
@@ -23,16 +35,6 @@ import type {
 	StructuredChunk,
 	CloseFunction,
 	GenericValue,
-} from 'n8n-workflow';
-import {
-	ManualExecutionCancelledError,
-	NodeConnectionTypes,
-	NodeOperationError,
-	Workflow,
-	UnexpectedError,
-	createRunExecutionData,
-	runDataAttemptedDynamicCredentials,
-	runDataUsedDynamicCredentials,
 } from 'n8n-workflow';
 import type PCancelable from 'p-cancelable';
 
@@ -65,6 +67,9 @@ import { WebhookResponseRelay } from './webhook-response-relay';
 @Service()
 export class JobProcessor {
 	private readonly runningJobs: Record<JobId, RunningJob> = {};
+
+	/** Reason a running job was cancelled, recorded by {@link cancelJob} and consumed once the job settles. */
+	private readonly jobCancellationReasons = new Map<JobId, CancellationReason>();
 
 	constructor(
 		private readonly logger: Logger,
@@ -329,12 +334,27 @@ export class JobProcessor {
 
 		this.runningJobs[job.id] = runningJob;
 
+		// The engine only checks `executionTimeoutTimestamp` between node executions, so it
+		// cannot interrupt a single node stuck mid-execution (e.g. a hanging HTTP call). This
+		// watchdog cancels the job independently of node boundaries, mirroring the regular-process
+		// timeout in `WorkflowRunner.runMainProcess`.
+		let timeoutWatchdog: NodeJS.Timeout | undefined;
+		if (executionTimeoutTimestamp !== undefined) {
+			const msUntilTimeout = Math.max(executionTimeoutTimestamp - Date.now(), 0);
+			timeoutWatchdog = setTimeout(() => this.cancelJob(job.id, 'timeout'), msUntilTimeout);
+		}
+
 		const run = await workflowRun;
 
+		clearTimeout(timeoutWatchdog);
 		delete this.runningJobs[job.id];
 
 		if (run?.status === 'canceled') {
-			throw new ManualExecutionCancelledError(executionId);
+			const reason = this.jobCancellationReasons.get(job.id) ?? 'manual';
+			this.jobCancellationReasons.delete(job.id);
+			throw reason === 'timeout'
+				? new TimeoutExecutionCancelledError(executionId)
+				: new ManualExecutionCancelledError(executionId);
 		}
 
 		const props = this.deriveJobFinishedProps(run, startedAt);
@@ -486,6 +506,10 @@ export class JobProcessor {
 	}
 
 	stopJob(jobId: JobId) {
+		this.cancelJob(jobId, 'manual'); // Job stops via scaling service are always user-initiated
+	}
+
+	private cancelJob(jobId: JobId, reason: CancellationReason) {
 		const runningJob = this.runningJobs[jobId];
 		if (!runningJob) return;
 
@@ -494,9 +518,10 @@ export class JobProcessor {
 			executionId,
 			workflowId,
 			workflowName,
-			reason: 'manual', // Job stops via scaling service are always user-initiated
+			reason,
 		});
 
+		this.jobCancellationReasons.set(jobId, reason);
 		runningJob.run.cancel();
 		delete this.runningJobs[jobId];
 	}
