@@ -6,13 +6,11 @@ import { z } from 'zod';
 
 import { IdentifierValidationError, ITokenIdentifier } from './identifier-interface';
 import { OAuth2MetadataHttpClient } from './oauth2-metadata-http-client';
-import { OAuth2OptionsSchema, sha256 } from './oauth2-utils';
+import { audienceFailureMessage, checkAudience, OAuth2OptionsSchema, sha256 } from './oauth2-utils';
 
 import { CacheService } from '@/services/cache/cache.service';
 
-// Use minimum of 30 seconds to avoid cache thrashing
 // Cap at 5 minutes to ensure periodic revalidation
-const MIN_TOKEN_CACHE_TIMEOUT = 30 * Time.seconds.toMilliseconds;
 const MAX_TOKEN_CACHE_TIMEOUT = 5 * Time.minutes.toMilliseconds;
 const DEFAULT_CACHE_TIMEOUT = 60 * Time.seconds.toMilliseconds; // 60 seconds
 
@@ -113,27 +111,78 @@ export class OAuth2TokenIntrospectionIdentifier implements ITokenIdentifier {
 
 		const hashedToken = sha256(context.identity);
 
-		const identifierCacheKey = `${CACHE_PREFIX}:subject:${metadata.issuer}:${hashedToken}`;
+		// Fold the options that decide the subject into the key, so a reconfigured
+		// resolver cannot keep serving subjects cached under its previous settings.
+		const optionsFingerprint = sha256(`${options.subjectClaim}:${this.expectedAudience(options)}`);
+		const identifierCacheKey = `${CACHE_PREFIX}:subject:${metadata.issuer}:${optionsFingerprint}:${hashedToken}`;
 		const cached = await this.cache.get<string>(identifierCacheKey);
 		if (cached) {
 			return cached;
 		}
 
-		let ttl = DEFAULT_CACHE_TIMEOUT;
 		const { subject, ttl: ttlOverwrite } = await this.resolveBasedOnTokenIntrospection(
 			metadata,
 			options,
 			context,
 		);
-		if (ttlOverwrite) {
-			ttl = ttlOverwrite;
-		}
 
-		await this.cache.set(identifierCacheKey, subject, ttl);
+		// `??`, not truthiness: a zero TTL means the token is spent, and caching the
+		// subject under the default would keep resolving it after it expired.
+		const ttl = ttlOverwrite ?? DEFAULT_CACHE_TIMEOUT;
+		if (ttl > 0) {
+			await this.cache.set(identifierCacheKey, subject, ttl);
+		}
 		return subject;
 	}
 
 	// ------------------------ Private Methods ----------------------- //
+
+	/**
+	 * The audience a token issued to this instance is expected to carry. Defaults to
+	 * our own client id, which is what most IdPs put in `aud` or `azp`; the override
+	 * exists for IdPs that name a separate resource identifier there instead.
+	 */
+	private expectedAudience(options: OAuth2IntrospectionOptions): string {
+		return options.expectedAudience ?? options.clientId;
+	}
+
+	/**
+	 * Enforcement is opt-in.
+	 *
+	 * Without an explicit expected audience the comparison falls back to the client id,
+	 * which authenticates our call to the introspection endpoint — not necessarily the
+	 * client the caller's token was issued to. The two coincide in the common setup,
+	 * but a deployment that introspects with a dedicated service client, or that serves
+	 * several caller applications, would legitimately not match. Enforcing on an
+	 * inferred value would break those on upgrade, so the fallback only reports.
+	 *
+	 * Once an audience is configured the admin has stated what to expect, and any
+	 * outcome other than a match is rejected.
+	 */
+	private assertAudience(
+		claims: Record<string, unknown>,
+		options: OAuth2IntrospectionOptions,
+		metadata: OAuth2Metadata,
+	): void {
+		const result = checkAudience(claims, this.expectedAudience(options));
+		if (result === 'matched') {
+			return;
+		}
+
+		if (!options.expectedAudience) {
+			this.logger.warn(
+				`${audienceFailureMessage(result)}. Access tokens are not bound to this instance; set an expected audience on the resolver.`,
+				{ issuer: metadata.issuer, result },
+			);
+			return;
+		}
+
+		this.logger.error('Introspected token failed the audience check', {
+			issuer: metadata.issuer,
+			result,
+		});
+		throw new IdentifierValidationError(audienceFailureMessage(result));
+	}
 
 	private parseOptions(options: Record<string, unknown>): OAuth2IntrospectionOptions {
 		try {
@@ -250,6 +299,10 @@ export class OAuth2TokenIntrospectionIdentifier implements ITokenIdentifier {
 			throw new IdentifierValidationError('Token is not active');
 		}
 
+		// Client authentication proves the IdP will answer us; `active` proves the token
+		// is live. Neither says it was minted for us, so bind it before trusting a subject.
+		this.assertAudience(introspectionData, options, metadata);
+
 		const subject = introspectionData[options.subjectClaim];
 		if (!subject) {
 			this.logger.error(
@@ -264,15 +317,12 @@ export class OAuth2TokenIntrospectionIdentifier implements ITokenIdentifier {
 
 		this.logger.debug('Token introspected successfully', { subject: subjectStr });
 
-		let ttl: number | undefined = undefined;
-		if (introspectionData.exp) {
-			const expiresIn = introspectionData.exp * 1000 - Date.now();
-			if (expiresIn > 0) {
-				ttl = Math.max(MIN_TOKEN_CACHE_TIMEOUT, Math.min(expiresIn, MAX_TOKEN_CACHE_TIMEOUT));
-			} else {
-				ttl = MIN_TOKEN_CACHE_TIMEOUT;
-			}
-		}
+		// `resolve` serves a cached subject without re-introspecting, so the entry must
+		// never outlive the token itself.
+		const ttl =
+			introspectionData.exp === undefined
+				? undefined
+				: Math.min(Math.max(introspectionData.exp * 1000 - Date.now(), 0), MAX_TOKEN_CACHE_TIMEOUT);
 
 		return { subject: subjectStr, ttl };
 	}
