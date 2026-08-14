@@ -250,6 +250,45 @@ export default defineConfig(
 		},
 	},
 	{
+		// Modal-key ratchet, half 1 of 2 (CAT-3688). Raise to 'error' at CAT-3973 exit.
+		// This file does not touch workflowsStore, so the package-wide list loses nothing.
+		files: ['src/app/constants/modals.ts'],
+		rules: {
+			'no-restricted-syntax': [
+				'warn',
+				{
+					selector:
+						'ExportNamedDeclaration > VariableDeclaration > VariableDeclarator[id.name!=/^MODAL_(CANCEL|CONFIRM|CLOSE)$/]',
+					message:
+						"Modal keys do not live in the shell. Declare this key in its owning feature's constants file (src/features/<feature>/<feature>.constants.ts) and register the modal from that feature's modals.ts fragment — see src/features/core/auth/modals.ts. A modal the shell genuinely owns declares its key beside its fragment in src/app/modals.manifest.ts, not here. Only MODAL_CANCEL/MODAL_CONFIRM/MODAL_CLOSE stay: they are dialog result sentinels, not modal keys.",
+				},
+				{
+					// Matches `export { X } from '...'` and a bare `export { X }` list.
+					selector: 'ExportNamedDeclaration[specifiers.length>0]',
+					message:
+						'Do not re-export a modal key through the shell — it keeps @/app/constants alive as an import path for a key the shell no longer owns, which is the reacquisition this ratchet exists to stop. Import it from its owning feature or package directly.',
+				},
+			],
+		},
+	},
+	{
+		// Modal-key ratchet, half 2 of 2 (CAT-3688). Matches direct members only, so each
+		// entry's nested state stays writable. `sneakyModal:` opens like `[KEY]:`, so
+		// `[computed=true]` was too narrow.
+		files: ['src/app/stores/defaults/modals.ts'],
+		rules: {
+			'no-restricted-syntax': [
+				'warn',
+				{
+					selector:
+						"VariableDeclarator[id.name='SHELL_MODAL_INITIAL_STATE'] > CallExpression > ObjectExpression > :matches(Property, SpreadElement)",
+					message:
+						"SHELL_MODAL_INITIAL_STATE only shrinks. Give the modal a ModalDefinition (component + initialState) in its feature's modals.ts fragment so it registers through modalRegistry and renders through DynamicModalLoader — see src/features/core/auth/modals.ts — and delete its <ModalRoot> from Modals.vue in the same change.",
+				},
+			],
+		},
+	},
+	{
 		files: ['src/features/agents/**/*.ts', 'src/features/agents/**/*.vue'],
 		rules: {
 			'@typescript-eslint/no-restricted-imports': [

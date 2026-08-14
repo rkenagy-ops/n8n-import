@@ -11,6 +11,8 @@ import { test } from '../../fixtures/base';
  * any error-level console message or uncaught page error is observed during the
  * load. They are intentionally light — UI behaviour is covered elsewhere.
  *
+ * They also fail on `[modals]` warnings — see `MODAL_WARNING_RE`.
+ *
  * Must run against the Vite dev server (`N8N_EDITOR_URL` set), which is what the
  * `test:dev-server-smoke` script wires up.
  */
@@ -24,18 +26,37 @@ const BENIGN_PATTERNS: Array<{ messageRe: RegExp; reason: string }> = [
 
 const isBenign = (text: string) => BENIGN_PATTERNS.some((p) => p.messageRe.test(text));
 
+/**
+ * An unregistered modal key renders closed instead of throwing (CAT-3967), so a
+ * lost registration fails silently. This warning is the only signal, and
+ * `import.meta.env.DEV` strips it from the production bundle the e2e job builds.
+ * Only this job runs the dev server, so only this job can see it.
+ *
+ * Other warnings stay non-fatal. The dev server emits many that are not defects.
+ */
+const MODAL_WARNING_RE = /\[modals\]/;
+
 const navigateAndAssertNoErrors = async (
 	page: Page,
 	label: string,
 	navigate: () => Promise<void>,
 ) => {
 	const consoleErrors: string[] = [];
+	const modalWarnings: string[] = [];
 	const pageErrors: string[] = [];
 
 	const onConsole = (message: ConsoleMessage) => {
+		const text = message.text();
+		const at = `(at ${message.location().url ?? '<unknown>'})`;
+
+		if (message.type() === 'warning') {
+			if (MODAL_WARNING_RE.test(text)) modalWarnings.push(`${text} ${at}`);
+			return;
+		}
+
 		if (message.type() !== 'error') return;
-		if (isBenign(message.text())) return;
-		consoleErrors.push(`${message.text()} (at ${message.location().url ?? '<unknown>'})`);
+		if (isBenign(text)) return;
+		consoleErrors.push(`${text} ${at}`);
 	};
 	const onPageError = (error: Error) => {
 		const firstFrame = error.stack?.split('\n')[1]?.trim() ?? '';
@@ -65,10 +86,14 @@ const navigateAndAssertNoErrors = async (
 		page.off('pageerror', onPageError);
 	}
 
-	if (pageErrors.length > 0 || consoleErrors.length > 0) {
+	if (pageErrors.length > 0 || consoleErrors.length > 0 || modalWarnings.length > 0) {
 		const sections = [
 			pageErrors.length > 0 && `Uncaught page errors:\n  ${pageErrors.join('\n  ')}`,
 			consoleErrors.length > 0 && `Error-level console messages:\n  ${consoleErrors.join('\n  ')}`,
+			modalWarnings.length > 0 &&
+				`Modal keys nothing defines — the modal will not open, it will not throw:\n  ${modalWarnings.join(
+					'\n  ',
+				)}`,
 			navigationError &&
 				`Navigation also failed (likely a downstream effect): ${navigationError.message.split('\n')[0]}`,
 		].filter(Boolean);
@@ -86,7 +111,7 @@ test.describe(
 			{
 				type: 'description',
 				description:
-					'Boots representative routes against the Vite dev server and fails on any error-level console message or uncaught page error during load.',
+					'Boots representative routes against the Vite dev server and fails on any error-level console message, uncaught page error, or [modals] unknown-key warning during load.',
 			},
 		],
 	},

@@ -102,6 +102,8 @@ jobs:
               packages/testing/containers/**
             dev-server-smoke:
               packages/frontend/editor-ui/vite.config.mts
+              # If wall-clock costs too much, narrow this glob. Do not drop the assertion.
+              packages/frontend/editor-ui/src/**
               pnpm-workspace.yaml
               packages/@n8n/*/package.json
               packages/testing/playwright/tests/dev-server-smoke/**
