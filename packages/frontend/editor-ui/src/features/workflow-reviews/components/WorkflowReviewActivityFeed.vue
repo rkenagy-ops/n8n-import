@@ -52,6 +52,12 @@ watch(
 watch(
 	entries,
 	(next, previous) => {
+		// Good for this update only, and only while its element is still in the list: `loadMore`
+		// bails out on a cursor it has already spent, leaving an anchor behind, and a refetch
+		// drops the entries an older anchor points at.
+		const anchor = prependAnchor?.element.isConnected === true ? prependAnchor : null;
+		prependAnchor = null;
+
 		if (next.length === 0) return;
 		if (!previous || previous.length === 0) {
 			scrollToBottom();
@@ -59,11 +65,13 @@ watch(
 		}
 		if (next[0]?.id !== previous[0]?.id) {
 			const container = scrollContainer.value;
-			if (container && prependAnchor) {
-				container.scrollTop +=
-					prependAnchor.element.getBoundingClientRect().top - prependAnchor.top;
+			// With no anchor the list was replaced rather than prepended to — a refetch keeps
+			// only what is newer than the page it got — so the newest entry is what to show.
+			if (!container || !anchor) {
+				scrollToBottom();
+				return;
 			}
-			prependAnchor = null;
+			container.scrollTop += anchor.element.getBoundingClientRect().top - anchor.top;
 			return;
 		}
 		if (next.at(-1)?.id !== previous.at(-1)?.id) scrollToBottom();
@@ -148,6 +156,7 @@ onMounted(() => {
 					v-for="entry in entries"
 					:key="entry.id"
 					role="listitem"
+					:class="$style.item"
 					data-test-id="workflow-review-activity-entry"
 				>
 					<component :is="resolveActivityComponent(entry)" :entry="entry" />
@@ -176,9 +185,36 @@ onMounted(() => {
 }
 
 .list {
+	/* The rail below spans this gap, so both read it from here. */
+	--review-activity--gap: var(--spacing--md);
+	/* Every entry leads with an `xxsmall` avatar (`N8nAvatar/avatarSizes.ts`), and a boxed
+		entry's negative margin and padding cancel out, so all avatars share this column. The
+		rail below is centred on it. */
+	--review-activity--avatar-size: 16px;
+
 	display: flex;
 	flex-direction: column;
-	gap: var(--spacing--md);
+	gap: var(--review-activity--gap);
+	/* Entries sit inset; a boxed entry cancels this to reach the panel edge. */
+	padding-inline: var(--spacing--sm);
+}
+
+.item {
+	position: relative;
+}
+
+/* Threads the entries into one timeline. Drawn in the gap above each entry rather than
+	inside it, because the line belongs to the space between two entries and only the list
+	knows that gap. The first entry has nothing above it to join. */
+.item:not(:first-child)::before {
+	content: '';
+	position: absolute;
+	/* Floats clear of both neighbours instead of butting into them, as the design does. The
+		row is taller than its avatar, so the same inset reads as a wider gap at the top. */
+	bottom: calc(100% + var(--spacing--5xs));
+	height: calc(var(--review-activity--gap) - 2 * var(--spacing--5xs));
+	left: calc(var(--review-activity--avatar-size) / 2);
+	border-left: var(--border);
 }
 
 .errorRow {
