@@ -42,12 +42,18 @@ const ABANDON_GRACE_LEASE_FRACTION = 0.25;
 
 /**
  * Consumes the workflow publication outbox on the leader instance. It owns the
- * queue mechanics only: the poll loop and claiming the next pending record. For
- * each claimed record it delegates to the applier (which reconciles triggers
- * and returns a result) and then to the reporter (which writes the terminal
- * status and side effects). Any unexpected error from the applier is turned
- * into a failed result so the reporter remains the single writer of terminal
- * outbox statuses.
+ * queue mechanics only: the poll loop and a pool of up to
+ * `workflowPublicationConcurrency` independent workers, each claiming pending
+ * records until none remain. For each claimed record a worker delegates to the
+ * applier (which reconciles triggers and returns a result) and then to the
+ * reporter (which writes the terminal status and side effects). Any unexpected
+ * error from the applier is turned into a failed result so the reporter
+ * remains the single writer of terminal outbox statuses.
+ *
+ * Coordination lives in the database, not in this class: claiming is atomic
+ * and per-workflow serialized, so workers (even across passes) never
+ * double-process a record. A worker stuck on one record therefore only
+ * occupies its own pool slot — the remaining slots keep serving new records.
  */
 @Service()
 export class WorkflowPublicationOutboxConsumer {
@@ -57,7 +63,14 @@ export class WorkflowPublicationOutboxConsumer {
 
 	private isShuttingDown = false;
 
-	private activeDrain: Promise<number> | null = null;
+	/** Worker passes in flight. A worker never rejects: it settles with the
+	 * error that ended its pass, or `null` when the pass completed. */
+	private readonly activeWorkers = new Set<Promise<Error | null>>();
+
+	/** Set when a wake-up arrives while the pool is at capacity; a worker
+	 * exiting then starts a follow-up pass, so a record committed after the
+	 * running workers' final claims is still picked up promptly. */
+	private wakeRequested = false;
 
 	constructor(
 		private readonly logger: Logger,
@@ -105,8 +118,9 @@ export class WorkflowPublicationOutboxConsumer {
 	async shutdown() {
 		this.isShuttingDown = true;
 		this.stopPolling();
-		// Wait for any in-flight drain to finish so triggers aren't left half-activated.
-		await this.activeDrain;
+		// Wait for in-flight workers to finish their current record so triggers
+		// aren't left half-activated.
+		await this.awaitIdle();
 	}
 
 	/**
@@ -125,94 +139,155 @@ export class WorkflowPublicationOutboxConsumer {
 		if (!this.instanceSettings.isLeader) return;
 
 		this.startPolling();
-		await this.drainPending();
+		try {
+			await this.drainPending();
+		} catch (error) {
+			// The pool already reported the underlying failure, and pubsub dispatch
+			// drops handler rejections (they would surface as unhandled promise
+			// rejections) — so neither rethrow nor re-report, just trace.
+			this.logger.debug('Publication outbox drain triggered by a wake-up failed', {
+				error: ensureError(error).message,
+			});
+		}
 	}
 
 	// The `workflow-publish-wake-up` event drains the outbox promptly (see
 	// `wakeUp`); the poller is kept as a fallback since pubsub delivery is not
-	// ensured.
+	// ensured. Topping up the pool is synchronous, so the next cycle is armed
+	// immediately — a worker stuck on a record never wedges the poll loop.
 	private schedulePollCycle() {
 		clearTimeout(this.pollTimeout);
 		if (!this.shouldKeepPolling()) return;
 
-		this.pollTimeout = setTimeout(async () => {
-			try {
-				await this.pollCycle();
-			} catch (error) {
-				this.errorReporter.error(error, { shouldBeLogged: true });
-			}
+		this.pollTimeout = setTimeout(() => {
+			this.topUpWorkers();
 
 			if (this.shouldKeepPolling()) this.schedulePollCycle();
 		}, this.workflowsConfig.publicationOutboxPollIntervalMs);
 	}
 
-	private async pollCycle() {
-		const processed = await this.drainPending();
-
-		// Only log if we processed more than 1 since we log each individual record
-		if (processed > 1) {
-			this.logger.debug(`Processed ${processed} workflow publication outbox records in this cycle`);
+	/**
+	 * Top the worker pool up to the configured concurrency and resolve once the
+	 * pool goes idle. Used by the pubsub wake-up, by leader startup for an
+	 * immediate drain, and by the reconciler after enqueueing records. Workers
+	 * stop claiming if the instance steps down or shuts down mid-pass.
+	 *
+	 * Resolution waits for every active worker, so a worker stuck on a hung
+	 * record delays it (bounded by the abort/abandon deadline) — but not the
+	 * processing of other records, which the remaining slots keep serving.
+	 * Rejects once the pool idles if a worker pass failed, with an error
+	 * wrapping the first failure. The pool has already reported the underlying
+	 * error (exactly once, at the source); the rejection exists so awaiting
+	 * callers can fail their own operation (e.g. the reconciler's failure
+	 * telemetry) — they report their layer's outcome, never the pool's error.
+	 */
+	async drainPending(): Promise<void> {
+		this.topUpWorkers();
+		const error = await this.awaitIdle();
+		if (error) {
+			// `level: 'warning'` makes the wrapper non-reportable (`shouldReport`
+			// false), so an awaiting caller's generic catch passing it to the
+			// ErrorReporter creates no second Sentry event — the pool's source
+			// report of the cause stays the single report of the failure.
+			throw new OperationalError('Workflow publication outbox drain failed', {
+				cause: error,
+				level: 'warning',
+			});
 		}
+	}
+
+	/** Resolves once the pool is idle, with the first worker error observed. */
+	private async awaitIdle(): Promise<Error | null> {
+		let firstError: Error | null = null;
+		// Loop: a follow-up pass (see `wakeRequested`) can repopulate the pool
+		// after the currently observed workers settle.
+		while (this.activeWorkers.size > 0) {
+			// `Promise.all` is safe here: workers settle with their error, never reject.
+			const outcomes = await Promise.all([...this.activeWorkers]);
+			firstError ??= outcomes.find((outcome) => outcome !== null) ?? null;
+		}
+		return firstError;
+	}
+
+	private topUpWorkers() {
+		if (!this.shouldKeepPolling()) return;
+
+		const concurrency = this.workflowsConfig.workflowPublicationConcurrency;
+		if (this.activeWorkers.size >= concurrency) {
+			// The running workers' final claims may predate the record behind this
+			// wake-up; have the next worker to exit run a follow-up pass.
+			this.wakeRequested = true;
+			return;
+		}
+
+		while (this.activeWorkers.size < concurrency) this.spawnWorker();
+	}
+
+	private spawnWorker() {
+		const worker = this.runWorkerPass()
+			.then(
+				() => null,
+				(error) => {
+					// A worker failure (e.g. a claim query error) is contained to its own
+					// slot. The pool owns its workers' errors and reports each exactly once
+					// here at the source, regardless of who is awaiting; `drainPending`
+					// rejects with a wrapper so awaiting callers can fail their own
+					// operation without re-reporting the cause.
+					const failure = ensureError(error);
+					this.errorReporter.error(failure, { shouldBeLogged: true });
+					return failure;
+				},
+			)
+			.finally(() => {
+				this.activeWorkers.delete(worker);
+				if (this.wakeRequested) {
+					this.wakeRequested = false;
+					if (this.shouldKeepPolling()) this.spawnWorker();
+				}
+			});
+		this.activeWorkers.add(worker);
 	}
 
 	/**
-	 * Claim and process every currently pending record in a single pass, returning
-	 * the number processed. Used both by the scheduled poll cycle and at leader
-	 * startup for an immediate drain. The loop stops if the instance steps down or
-	 * shuts down mid-drain; claiming is atomic, so an extra concurrent drain never
-	 * double-processes a record. Concurrent callers coalesce onto the same in-flight
-	 * pass rather than running an overlapping drain, which also lets shutdown wait
-	 * for the active pass to settle.
+	 * Claim and process pending records until none remain. An idle pass — the
+	 * first claim finds nothing — starts no tracing span, so an idle leader
+	 * doesn't emit one empty span per worker per poll tick.
 	 */
-	async drainPending(): Promise<number> {
-		if (this.activeDrain) return await this.activeDrain;
+	private async runWorkerPass(): Promise<void> {
+		if (!this.shouldKeepPolling()) return;
 
-		const drain = this.runDrain();
-		this.activeDrain = drain;
-		try {
-			return await drain;
-		} finally {
-			this.activeDrain = null;
-		}
-	}
+		const first = await this.outboxRepository.claimNextPendingRecord();
+		if (!first) return;
 
-	private async runDrain(): Promise<number> {
-		const concurrency = this.workflowsConfig.workflowPublicationConcurrency;
-		return await this.tracing.startSpan(
+		await this.tracing.startSpan(
 			{
 				name: 'Publication outbox drain',
 				op: 'publication.outbox.drain',
-				attributes: { 'n8n.publication.consumer_concurrency': concurrency },
+				attributes: {
+					'n8n.publication.consumer_concurrency':
+						this.workflowsConfig.workflowPublicationConcurrency,
+				},
 			},
 			async (span) => {
 				let processed = 0;
-				// Run worker loops in parallel. Each claims and processes records
-				// until none remain (claiming is atomic, so workers never grab the same record).
-				let workerFailed = false;
-				const runWorker = async () => {
-					while (!workerFailed && this.shouldKeepPolling()) {
-						const record = await this.outboxRepository.claimNextPendingRecord();
-						if (!record) break;
+				let record: WorkflowPublicationOutbox | null = first;
+				while (record) {
+					if (await this.processRecordWithAbort(record)) processed++;
 
-						if (await this.processRecordWithAbort(record)) processed++;
-					}
-				};
+					record = this.shouldKeepPolling()
+						? await this.outboxRepository.claimNextPendingRecord()
+						: null;
+				}
 
-				const workerTasks = Array.from({ length: concurrency }, async () => {
-					await runWorker().catch((error) => {
-						workerFailed = true;
-						throw error;
-					});
-				});
-
-				const results = await Promise.allSettled(workerTasks);
-
-				const failure = results.find((r) => r.status === 'rejected');
-				if (failure?.status === 'rejected') throw failure.reason;
+				// Only log if we processed more than 1 since we log each individual record
+				if (processed > 1) {
+					this.logger.debug(
+						`Processed ${processed} workflow publication outbox records in this pass`,
+					);
+				}
 
 				span.setAttribute('n8n.publication.records_processed', processed);
 				span.setStatus({ code: SpanStatus.ok });
-				return processed;
 			},
 		);
 	}
