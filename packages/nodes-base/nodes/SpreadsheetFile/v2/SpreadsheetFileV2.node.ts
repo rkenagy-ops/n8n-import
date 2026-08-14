@@ -7,6 +7,7 @@ import type {
 } from 'n8n-workflow';
 import { NodeConnectionTypes } from 'n8n-workflow';
 
+import { oldVersionNotice } from '../../../utils/descriptions';
 import * as fromFile from './fromFile.operation';
 import * as toFile from './toFile.operation';
 import { operationProperty } from '../description';
@@ -24,7 +25,12 @@ export class SpreadsheetFileV2 implements INodeType {
 			},
 			inputs: [NodeConnectionTypes.Main],
 			outputs: [NodeConnectionTypes.Main],
-			properties: [operationProperty, ...fromFile.description, ...toFile.description],
+			properties: [
+				oldVersionNotice,
+				operationProperty,
+				...fromFile.description,
+				...toFile.description,
+			],
 		};
 	}
 
